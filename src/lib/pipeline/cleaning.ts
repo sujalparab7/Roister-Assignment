@@ -244,11 +244,16 @@ export function extractLeadFields(
     "headcount",
   ]);
   const location = pickField(row, [
+    // Prefer company-level geography when the CSV also includes contact location.
+    "company country",
+    "company location",
+    "company headquarters",
+    "company hq",
+    "headquarters",
+    "hq",
     "location",
     "country",
     "city",
-    "headquarters",
-    "hq",
   ]);
   const description = pickField(row, [
     "description",
