@@ -1,36 +1,88 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# roister — Lead List Qualification
 
-## Getting Started
+A full-stack B2B lead qualification and data-cleaning pipeline built for the **roister Full-Stack Engineering Intern** assignment.
 
-First, run the development server:
+Upload a **Leads CSV** (including large 50,000+ row lists) and an **Ideal Customer Profile (ICP) PDF**, automatically generate editable Company-Fit and Title-Fit prompts using Gemini, score leads against your ICP, apply post-fit email/domain/name cleaning checks, and export the final qualified list.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+---
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Tech Stack
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+* **Framework:** Next.js 16 (App Router) + TypeScript + Tailwind CSS
+* **Database & ORM:** PostgreSQL (Neon Serverless) + Drizzle ORM
+* **LLM:** Google Gemini API (`@google/genai`) with structured JSON schema outputs
+* **Parsing:** `PapaParse` (client-side streaming CSV parse) & `unpdf` (server-side ICP PDF text extraction)
+* **Deployment:** Vercel + Neon
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+---
 
-## Learn More
+## Application Architecture & Large-Dataset Handling
 
-To learn more about Next.js, take a look at the following resources:
+### 1. Resumable, Batch-Checkpointed Pipeline
+Serverless functions (such as Vercel) have per-request execution timeouts and payload size limits. To process tens of thousands of leads reliably without timeouts or browser memory crashes:
+* **Chunked CSV Ingestion (`POST /api/campaigns/[id]/leads/import`):** CSV files are parsed client-side with `PapaParse` and uploaded in 1,000-row chunks. Each chunk runs preprocessing checks (blank email, malformed email, duplicate email) and bulk-inserts valid rows into Neon PostgreSQL in 500-row SQL batches with `ON CONFLICT DO NOTHING`.
+* **DB-Checkpointed Batch Runner (`POST /api/campaigns/[id]/process-batch`):** Scoring and post-fit checks execute in idempotent, resumable stages (`import` → `clean` → `company_fit` → `title_fit` → `finalize`). Progress and all 14 reporting counters are persisted in PostgreSQL after every batch, enabling **Pause / Resume** and automatic recovery from the last completed batch if interrupted.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+### 2. Company & Title Deduplication (5x–20x LLM Speedup)
+* **Company Fit:** Before calling Gemini, leads are grouped by normalized company domain/name into a deduplicated `companies` table. Each unique company is scored **once** per campaign (in batches of 20) and mapped back to all matching leads.
+* **Title Fit:** Only leads that pass `company_fit` proceed to `title_fit`. Job titles are normalized and deduplicated in `title_decisions`, so identical titles (e.g. `CTO`, `VP of Engineering`) are scored **once** per campaign (in batches of 35) and applied across all matching leads.
+* **Model Resilience:** Calls to Gemini (`src/lib/pipeline/gemini.ts`) use structured JSON schemas and automatic fallback across Gemini models if a model experiences transient `503` high-demand errors.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+### 3. Indexed Pagination & Streaming Export
+* **Results Table (`GET /api/campaigns/[id]/leads`):** Uses indexed PostgreSQL queries (`LIMIT`/`OFFSET` with composite indexes on `campaign_id`, `is_qualified`, `company_fit`, `title_fit`) so the UI stays fast even with 50,000+ rows.
+* **CSV Export (`GET /api/campaigns/[id]/export`):** Streams qualified leads directly from PostgreSQL in 2,000-row cursors using a `ReadableStream`, avoiding in-memory buffering.
 
-## Deploy on Vercel
+---
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Qualification Pipeline Rules
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. **Preprocessing:** Drops blank emails, malformed emails, and duplicate emails (both intra-chunk and cross-chunk); logs unparseable CSV rows to `import_errors` without halting import.
+2. **ICP Prompt Generation:** Extracts text from the uploaded ICP PDF and generates editable **Company-Fit** and **Title-Fit** prompts.
+3. **Company Fit & Title Fit:** Evaluates unique companies and job titles against the prompts (`fit` / `no_fit`).
+4. **Post-Fit Data Checks:**
+   * **Personal Email Filter:** Drops public mailbox providers (`gmail.com`, `yahoo.com`, `outlook.com`, `icloud.com`, `proton.me`, etc.) unless the company domain matches the email provider.
+   * **Email Domain Matching:** Verifies email domain belongs to the company, allowing reasonable TLD/subdomain variations (e.g., `pat@acme.io` vs `acme.com`).
+   * **Name & Company Cleaning:** Strips person prefixes (`Dr`, `Prof`, `Professor`, `Mr`, `Mrs`, `Ms`, `Miss`, `Sir`), emojis/symbols (applying the first-word rule when stripped), and company suffixes/headlines (`Inc`, `Ltd`, `Pte Ltd`, `LLC`, `LLP`, `- Powered by AI`, parenthetical full names).
+
+---
+
+## Local Setup Instructions
+
+### Prerequisites
+* Node.js 20+
+* A [Neon PostgreSQL](https://neon.tech) database
+* A [Google Gemini API](https://aistudio.google.com) key
+
+### Steps
+
+1. **Clone the repository**
+   ```bash
+   git clone https://github.com/sujalparab7/Roister-Assignment.git
+   cd Roister-Assignment
+   ```
+
+2. **Install dependencies**
+   ```bash
+   npm install
+   ```
+
+3. **Configure environment variables**
+   Copy `.env.example` to `.env` and fill in your credentials:
+   ```bash
+   cp .env.example .env
+   ```
+   Required variables:
+   * `DATABASE_URL` — Neon PostgreSQL connection string
+   * `GEMINI_API_KEY` — Google Gemini API key
+   * `GEMINI_MODEL` — Optional (defaults to `gemini-3.5-flash-lite`)
+
+4. **Push the database schema to Neon**
+   ```bash
+   npx drizzle-kit push
+   ```
+
+5. **Run the development server**
+   ```bash
+   npm run dev
+   ```
+   Open [http://localhost:3000](http://localhost:3000) in your browser.
